@@ -132,10 +132,16 @@ jobs:
           # had, so a deploy needs them on both sides or the NEXT swap (a roll
           # back included) would go without the health check.
           warmup_confirmed() {
-            local found
-            found=$(az webapp config appsettings list -g "$RG" -n "$APP" "$@" \
-              --query "length([?(name=='WEBSITE_SWAP_WARMUP_PING_PATH' || name=='WEBSITE_SWAP_WARMUP_PING_STATUSES') && value!=''])" -o tsv) || return 1
-            [ "$found" = "2" ]
+            local found i
+            for i in 1 2 3; do
+              if found=$(az webapp config appsettings list -g "$RG" -n "$APP" "$@" \
+                --query "length([?(name=='WEBSITE_SWAP_WARMUP_PING_PATH' || name=='WEBSITE_SWAP_WARMUP_PING_STATUSES') && value])" -o tsv); then
+                [ "$found" = "2" ]
+                return
+              fi
+              if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
+            done
+            return 1
           }
           if ! warmup_confirmed --slot "$SLOT"; then
             echo "::error::WEBSITE_SWAP_WARMUP_PING_PATH and _STATUSES could not be confirmed on the staging slot of $APP: the swap would not wait for the health check."
@@ -160,8 +166,8 @@ jobs:
             image="$INPUT_IMAGE"
           fi
 
-          if ! [[ "$image" =~ ^[A-Za-z0-9._/:@-]+$ ]]; then
-            echo "::error::The image name is empty or has unexpected characters"
+          if ! [[ "$image" =~ ^[A-Za-z0-9._/:@-]+$ ]] || [ -z "${image%%:*}" ] || [[ "$image" != *:* ]]; then
+            echo "::error::The image name is empty, has no tag or has unexpected characters"
             exit 1
           fi
           # Images are tagged with their version. In a roll back, a slot whose
@@ -197,7 +203,7 @@ jobs:
           for i in 1 2 3; do
             state=$(az webapp show -g "$RG" -n "$APP" --slot "$SLOT" --query state -o tsv 2>/dev/null || echo "")
             [ -n "$state" ] && break
-            sleep "$DELAY"
+            if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
           done
           if [ -z "$state" ]; then
             echo "::error::The state of the staging slot of $APP could not be read"

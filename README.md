@@ -24,10 +24,45 @@ with:
   health_check_path: '/health'
   env_staging: 'Production-Europe-Staging'
   env_production: 'Production-Europe'
+  version: '20260223-a1b2c3d'
+  # Optional: stop the staging slot once the deploy is over (it is started
+  # again by the next deploy). The caller must then serialize its runs.
+  stop_staging_after: true
 secrets: inherit
 ```
 
 **Outputs:** `deployment_status` — `staging-only`, `healthy`, `rolled-back`, or `unhealthy`
+
+---
+
+### `container-slot-deploy.yml`
+**Used by:** humind-chat-service (production)
+
+Zero-downtime deployment of a Docker image to an Azure App Service through its `staging` slot, kept stopped between deploys.
+
+**Flow:** Set image and version on the stopped slot → Start → Wait for its instances → Swap (warm-up on `/health`) → Verify production → Swap back on failure → Stop the slot
+
+**Requires:** a slot named `staging`, `WEBSITE_SWAP_WARMUP_PING_PATH` / `_STATUSES` on the app and its slot (the run refuses a slot without them), per-slot settings marked sticky, and the identities the slot needs.
+
+```yaml
+uses: Castieldan/humind-workflows/.github/workflows/container-slot-deploy.yml@main
+with:
+  app_name: ${{ vars.PROD_EU_APP_NAME }}
+  resource_group: ${{ vars.PROD_EU_RESOURCE_GROUP }}
+  image_uri: 'registry.azurecr.io/my-service:20260223-a1b2c3d'
+  version: '20260223-a1b2c3d'
+  app_url: ${{ vars.PROD_EU_URL }}
+  environment_name: 'Production-Europe'
+```
+
+**Roll back:** same call with `rollback: true` and no `image_uri`. `version` is then the version the slot must hold (the one that was in production before the last deploy); the run refuses anything else.
+
+---
+
+### `container-app-deploy.yml`
+**Used by:** humind-scheduler-service, humind-helpcenter, humind-chat-service (pre-production)
+
+Deploy a Docker image to an Azure App Service in place: new image on the live app, then restart. Every instance of the region stops at once during the restart; use `container-slot-deploy.yml` when the app has a staging slot.
 
 ---
 

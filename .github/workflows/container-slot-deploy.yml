@@ -1,0 +1,312 @@
+# Reusable workflow: zero-downtime deploy of a Docker image to an Azure App
+# Service through its staging slot.
+#
+# Deploy (one region per call, serialized per app by `concurrency`):
+#   1. APP_VERSION and the image are set on the staging slot. The slot is kept
+#      STOPPED between deploys, so these two writes restart nothing.
+#   2. The slot starts once, with the right image and version, and every one
+#      of its instances must come up.
+#   3. Swap staging -> production. Azure warms the slot up first and refuses
+#      the swap unless /health answers 200 (WEBSITE_SWAP_WARMUP_PING_PATH and
+#      _STATUSES on the slot: checked up front, a slot without them would be
+#      swapped in whatever it answers). Production keeps serving the whole
+#      time; a failed warm-up leaves it untouched.
+#   4. Production must then run the new image AND the new APP_VERSION, read
+#      through the management plane (*.azurewebsites.net is IP-restricted).
+#   5. On failure after the swap: swap back (the previous version is still
+#      in staging).
+#   6. On success the previous version stays started in the slot for a while,
+#      then the slot is stopped: it shares its App Service plan with the live
+#      apps, and a started slot runs the service's background loops.
+#
+# Roll back (`rollback: true`): nothing is built or written. The version the
+# staging slot still holds (the previous one, after a successful deploy) is
+# swapped back into production through the same steps, in the same
+# concurrency group as a deploy. `version` names the version expected in the
+# slot and the run refuses anything else: after a FAILED deploy the slot holds
+# the rejected version, which must never be swapped in by mistake. The image
+# tag must be that version too (images are tagged with their version).
+# A roll back waits for a deploy run of the same app to finish, wait and stop
+# included: to roll back at once, cancel that deploy run first (the slot is
+# then still started).
+#
+# Why not container-app-deploy.yml: it changes the image on the live app and
+# ends with `az webapp restart`, which stops every instance of the region at
+# once.
+#
+# Requirements on the app (humind-infrastructure): a slot named `staging`,
+# the warm-up settings on the app AND its slot, any per-slot setting marked
+# sticky, and every identity the slot needs (a swap does not move identities).
+# The caller should serialize its own runs (workflow-level `concurrency`).
+#
+# Called by: humind-chat-service (prod EU + US, deploy and roll back)
+
+name: Container Slot Deploy
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: 'Azure App Service name (production slot)'
+        required: true
+        type: string
+      resource_group:
+        description: 'Azure resource group containing the App Service'
+        required: true
+        type: string
+      image_uri:
+        description: 'Full image URI to deploy (registry/name:tag). Unused when rollback is true.'
+        required: false
+        type: string
+        default: ''
+      version:
+        description: 'Deploy: version string injected as APP_VERSION (follows the swap into production). Roll back: the APP_VERSION the staging slot must hold.'
+        required: true
+        type: string
+      rollback:
+        description: 'Swap the version held by the staging slot back into production instead of deploying image_uri'
+        required: false
+        type: boolean
+        default: false
+      app_url:
+        description: 'Public URL of the App Service (shown on the GitHub environment)'
+        required: true
+        type: string
+      environment_name:
+        description: 'GitHub environment name (e.g. Production-Europe)'
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment_name }}
+      url: ${{ inputs.app_url }}
+    # Two runs must never swap the same app at the same time.
+    # cancel-in-progress stays false: an interrupted swap is worse than a wait.
+    concurrency:
+      group: container-slot-deploy-${{ inputs.app_name }}
+      cancel-in-progress: false
+    # A swap whose warm-up never answers can take Azure more than 20 min to
+    # give up. A timeout cancels the job and skips every later step, the stop
+    # of the slot included: leave room for a slow swap plus what follows it.
+    timeout-minutes: 45
+    env:
+      RG: ${{ inputs.resource_group }}
+      APP: ${{ inputs.app_name }}
+      SLOT: staging
+      VERSION: ${{ inputs.version }}
+      INPUT_IMAGE: ${{ inputs.image_uri }}
+      ROLLBACK: ${{ inputs.rollback }}
+      # Management-plane checks: attempts, and seconds between two attempts.
+      RETRIES: '30'
+      DELAY: '10'
+      # Seconds the previous version stays started in the slot after a swap.
+      DRAIN: '150'
+    steps:
+      - name: Login to Azure (OIDC)
+        id: login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check the request and resolve the image
+        # Nothing read here is printed or written to GITHUB_ENV before it has
+        # been checked: a line break in a value would add environment variables
+        # to the later steps or forge workflow commands in the log.
+        run: |
+          if ! [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::version is empty or has unexpected characters"
+            exit 1
+          fi
+
+          # Both warm-up settings, or the swap takes any answer for a healthy one.
+          # App settings follow the swap: the slot ends up with what production
+          # had, so a deploy needs them on both sides or the NEXT swap (a roll
+          # back included) would go without the health check.
+          warmup_confirmed() {
+            local found i
+            for i in 1 2 3; do
+              if found=$(az webapp config appsettings list -g "$RG" -n "$APP" "$@" \
+                --query "length([?(name=='WEBSITE_SWAP_WARMUP_PING_PATH' || name=='WEBSITE_SWAP_WARMUP_PING_STATUSES') && value])" -o tsv); then
+                [ "$found" = "2" ]
+                return
+              fi
+              if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
+            done
+            return 1
+          }
+          if ! warmup_confirmed --slot "$SLOT"; then
+            echo "::error::WEBSITE_SWAP_WARMUP_PING_PATH and _STATUSES could not be confirmed on the staging slot of $APP: the swap would not wait for the health check."
+            exit 1
+          fi
+          if [ "$ROLLBACK" != "true" ] && ! warmup_confirmed; then
+            echo "::error::WEBSITE_SWAP_WARMUP_PING_PATH and _STATUSES could not be confirmed on $APP itself: after this swap the slot would hold its settings, and the next swap would not wait for the health check."
+            exit 1
+          fi
+
+          if [ "$ROLLBACK" = "true" ]; then
+            fx=$(az webapp config show -g "$RG" -n "$APP" --slot "$SLOT" --query linuxFxVersion -o tsv)
+            image="${fx#DOCKER|}"
+            held=$(az webapp config appsettings list -g "$RG" -n "$APP" --slot "$SLOT" \
+              --query "[?name=='APP_VERSION'].value | [0]" -o tsv)
+            if [ "$held" != "$VERSION" ]; then
+              if [[ "$held" =~ ^[A-Za-z0-9._-]+$ ]]; then shown="'$held'"; else shown="no readable version"; fi
+              echo "::error::The staging slot of $APP holds $shown, not '$VERSION'. Run again with the version it holds only if production must return to that one."
+              exit 1
+            fi
+          else
+            image="$INPUT_IMAGE"
+          fi
+
+          if ! [[ "$image" =~ ^[A-Za-z0-9._/:@-]+$ ]] || [ -z "${image%%:*}" ] || [[ "$image" != *:* ]]; then
+            echo "::error::The image name is empty, has no tag or has unexpected characters"
+            exit 1
+          fi
+          # Images are tagged with their version. In a roll back, a slot whose
+          # label and image tag differ comes from a deploy stopped half-way.
+          if [ "${image##*:}" != "$VERSION" ]; then
+            echo "::error::The image is not tagged '$VERSION'. Deploy: tag the image with its version. Roll back: the slot of $APP does not hold what its label says, do not swap it in."
+            exit 1
+          fi
+          echo "Version $VERSION, image $image"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Set APP_VERSION and image on the staging slot
+        id: set
+        if: ${{ !inputs.rollback }}
+        run: |
+          az webapp config appsettings set \
+            --resource-group "$RG" --name "$APP" --slot "$SLOT" \
+            --settings APP_VERSION="$VERSION" \
+            --output none
+          az webapp config container set \
+            --resource-group "$RG" --name "$APP" --slot "$SLOT" \
+            --container-image-name "$IMAGE" \
+            --output none
+
+      - name: Start the staging slot
+        id: start
+        # Starting a slot that already runs does nothing (e.g. after a cancelled
+        # run); in a deploy the two writes above have then restarted it with the
+        # new values. `started_by_run` tells the last step whether this run may
+        # stop the slot after a failure.
+        run: |
+          state=""
+          for i in 1 2 3; do
+            state=$(az webapp show -g "$RG" -n "$APP" --slot "$SLOT" --query state -o tsv 2>/dev/null || echo "")
+            [ -n "$state" ] && break
+            if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
+          done
+          if [ -z "$state" ]; then
+            echo "::error::The state of the staging slot of $APP could not be read"
+            exit 1
+          fi
+          if [ "$state" != "Running" ]; then
+            echo "started_by_run=true" >> "$GITHUB_OUTPUT"
+          fi
+          az webapp start --resource-group "$RG" --name "$APP" --slot "$SLOT"
+
+      - name: Wait for every instance of the staging slot
+        # Fails here, in a few minutes and with a clear message, when the
+        # container does not start, instead of inside a swap that waits much
+        # longer. The health check itself is the warm-up of the swap.
+        run: |
+          for i in $(seq 1 "$RETRIES"); do
+            fx=$(az webapp config show -g "$RG" -n "$APP" --slot "$SLOT" --query linuxFxVersion -o tsv 2>/dev/null || echo "")
+            states=$(az webapp list-instances -g "$RG" -n "$APP" --slot "$SLOT" --query "[].state" -o tsv 2>/dev/null | sort -u | tr '\n' ' ')
+            if [ "$fx" = "DOCKER|$IMAGE" ] && [ "$states" = "READY " ]; then
+              echo "Staging slot ready with $IMAGE"
+              exit 0
+            fi
+            if [ "$fx" = "DOCKER|$IMAGE" ]; then image_set=yes; else image_set=no; fi
+            echo "Attempt $i/$RETRIES: image set=$image_set, instances ready=$([ "$states" = "READY " ] && echo yes || echo no)"
+            [ "$i" -lt "$RETRIES" ] && sleep "$DELAY"
+          done
+          echo "::error::The staging slot of $APP did not come up with $IMAGE"
+          exit 1
+
+      - name: Swap staging into production
+        id: swap
+        # Azure warms the slot up on /health (200 required) before switching
+        # traffic; a failed warm-up aborts the swap and production is untouched.
+        run: |
+          az webapp deployment slot swap \
+            --resource-group "$RG" --name "$APP" \
+            --slot "$SLOT" --target-slot production
+
+      - name: Verify production runs the expected version
+        run: |
+          for i in $(seq 1 "$RETRIES"); do
+            state=$(az webapp show -g "$RG" -n "$APP" --query state -o tsv 2>/dev/null || echo Unknown)
+            fx=$(az webapp config show -g "$RG" -n "$APP" --query linuxFxVersion -o tsv 2>/dev/null || echo "")
+            ver=$(az webapp config appsettings list -g "$RG" -n "$APP" --query "[?name=='APP_VERSION'].value | [0]" -o tsv 2>/dev/null || echo "")
+            if [ "$state" = "Running" ] && [ "$fx" = "DOCKER|$IMAGE" ] && [ "$ver" = "$VERSION" ]; then
+              echo "Production of $APP runs $IMAGE ($VERSION)"
+              exit 0
+            fi
+            echo "Attempt $i/$RETRIES: production not confirmed yet (state=$state)"
+            [ "$i" -lt "$RETRIES" ] && sleep "$DELAY"
+          done
+          echo "::error::Production of $APP could not be confirmed on $IMAGE ($VERSION) after the swap"
+          exit 1
+
+      - name: Swap back after a failed deploy
+        id: rollback
+        # Deploy only. In a roll back the slot holds the faulty version: swapping
+        # back would put it in production again.
+        if: ${{ failure() && steps.swap.outcome == 'success' && !inputs.rollback }}
+        run: |
+          echo "::warning::Deploy of $APP not confirmed: swapping the previous version back into production"
+          az webapp deployment slot swap \
+            --resource-group "$RG" --name "$APP" \
+            --slot "$SLOT" --target-slot production
+
+      - name: Report an unconfirmed roll back
+        if: ${{ failure() && steps.swap.outcome == 'success' && inputs.rollback }}
+        run: |
+          echo "::error::The swap was done but production of $APP could not be read back. It should now run $VERSION: check it by hand. Nothing was swapped back. The staging slot is left started with the version that just left production: stop it by hand once production is confirmed."
+
+      - name: Keep the previous version started for a while
+        # Measured on a first swap, with no sticky setting differing between the
+        # app and its slot: the former production instances keep running inside
+        # the slot, so the answers and WebSockets they were serving end when the
+        # slot STOPS, not at the swap. Azure may recycle them at the swap when
+        # sticky settings differ. Either way, until the stop below a swap back
+        # finds the previous version warm.
+        if: success()
+        run: sleep "$DRAIN"
+
+      - name: Stop the staging slot
+        # Stopped when this run is done with it:
+        #   - success: it holds the version that just left production.
+        #   - deploy swapped back: it holds the rejected version.
+        #   - failure before or during the swap, when this run wrote the slot
+        #     (deploy) or started it: it holds a version that must not keep its
+        #     memory and its background loops. Stopping the slot never touches
+        #     production, even if Azure finished a swap the CLI gave up on.
+        # Left started otherwise: a failed swap back or an unconfirmed roll back
+        # (it may hold the last good version), a slot that was already started
+        # before a roll back that failed early, a cancelled run.
+        # A stop that fails must not fail a deploy that is live and healthy.
+        if: >-
+          ${{ !cancelled() && steps.login.outcome == 'success' && (
+            success() ||
+            steps.rollback.outcome == 'success' ||
+            (steps.swap.outcome != 'success' &&
+              (steps.start.outputs.started_by_run == 'true' || steps.set.outcome == 'success'))
+          ) }}
+        run: |
+          az webapp stop --resource-group "$RG" --name "$APP" --slot "$SLOT" \
+            || echo "::warning::The staging slot of $APP could not be stopped: stop it by hand"
+
+      - name: Logout from Azure
+        if: always()
+        run: az logout

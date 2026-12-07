@@ -6,7 +6,10 @@
 # Health check matches the deployed version against the app's response —
 # catches stuck restarts where the App Service didn't pick up the new image.
 #
-# Called by: humind-chat-service, humind-scheduler-service
+# Called by: humind-scheduler-service, humind-helpcenter, humind-chat-service.
+# Ends with `az webapp restart`, which stops every instance of the region at
+# once: a service with a staging slot uses container-slot-deploy.yml instead
+# (no downtime).
 
 name: Container App Deploy
 

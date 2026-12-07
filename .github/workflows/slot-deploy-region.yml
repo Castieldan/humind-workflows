@@ -1,6 +1,13 @@
 # Reusable workflow: Slot-based App Service deployment for one region
 # Handles: deploy to staging slot → verify → swap → verify production → rollback on failure
 #
+# `stop_staging_after: true` keeps the staging slot STOPPED between deploys: a
+# started slot holds its memory on the App Service plan it shares with the
+# live apps. The slot is started again at the beginning of the next deploy; a
+# slot that is already running is left alone, so callers that do not opt in
+# see no change. Callers that opt in must serialize their runs (workflow-level
+# `concurrency`): the stop of one run must not land inside the next deploy.
+#
 # Called by: humind-backend, humind-website
 
 name: Slot Deploy Region
@@ -77,6 +84,16 @@ on:
         description: 'Version string injected as APP_VERSION on the staging slot before deploy. Swaps to production with the swap, so the live slot ends up with the right value.'
         required: true
         type: string
+      stop_staging_after:
+        description: 'Stop the staging slot once the deploy is over (it is started again by the next deploy). Ignored when skip_swap is true.'
+        required: false
+        type: boolean
+        default: false
+      staging_drain_seconds:
+        description: 'With stop_staging_after: seconds the previous version stays started in the staging slot after a successful swap, one swap away from production, before the slot is stopped'
+        required: false
+        type: string
+        default: '60'
     outputs:
       deployment_status:
         description: 'Final deployment status: staging-only, healthy, or unhealthy'
@@ -107,6 +124,50 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Start the staging slot if it is stopped
+        # A slot left stopped by `stop_staging_after` (or by hand) cannot take a
+        # zip deploy. A slot that is already running is left alone (if its state
+        # cannot be read, it gets a start, which does nothing to a running
+        # slot). After a start, wait for the slot AND its deployment endpoint
+        # (Kudu, reached by `az webapp log deployment list`): the zip deploy
+        # below goes through it.
+        uses: azure/CLI@v2
+        with:
+          azcliversion: latest
+          inlineScript: |
+            slot_state() {
+              az webapp show \
+                --name "${{ inputs.app_name }}" \
+                --resource-group "${{ inputs.resource_group }}" \
+                --slot "${{ inputs.staging_slot_name }}" \
+                --query state -o tsv 2>/dev/null || echo "Unknown"
+            }
+            state=$(slot_state)
+            if [ "$state" = "Running" ]; then
+              echo "Staging slot already running"
+              exit 0
+            fi
+            echo "Staging slot is $state: starting it"
+            az webapp start \
+              --name "${{ inputs.app_name }}" \
+              --resource-group "${{ inputs.resource_group }}" \
+              --slot "${{ inputs.staging_slot_name }}"
+            for i in $(seq 1 30); do
+              state=$(slot_state)
+              if [ "$state" = "Running" ] && az webapp log deployment list \
+                  --name "${{ inputs.app_name }}" \
+                  --resource-group "${{ inputs.resource_group }}" \
+                  --slot "${{ inputs.staging_slot_name }}" \
+                  --output none 2>/dev/null; then
+                echo "Staging slot started and ready for a deploy"
+                exit 0
+              fi
+              echo "Attempt $i/30: state=$state, deployment endpoint not ready, retrying in 10s..."
+              sleep 10
+            done
+            echo "::error::Staging slot of ${{ inputs.app_name }} did not come up after start"
+            exit 1
 
       - name: Deploy to ${{ inputs.region_label }} staging slot
         uses: azure/CLI@v2
@@ -347,6 +408,70 @@ jobs:
       - name: Logout from Azure
         run: az logout
         if: always()
+
+  # ============================================
+  # STOP THE STAGING SLOT (opt-in)
+  # ============================================
+  # Stopped only after the two outcomes that leave nothing to do with it:
+  #   - swap done and production healthy: it holds the previous version, kept
+  #     started for `staging_drain_seconds` (a swap back finds it warm), then
+  #     stopped. A later roll back = start the slot, then swap.
+  #   - roll back done: it holds the rejected version.
+  # Left running in every other case, as before this job existed: a failed
+  # deploy or staging check (so "Re-run failed jobs" still finds the slot), a
+  # failed or cancelled swap, production unhealthy without a successful roll
+  # back (the slot then holds the last good version).
+  # This job never fails the deploy: production is live and healthy by then,
+  # and a failure here would skip the regions that come next in the caller.
+  stop-staging:
+    runs-on: ubuntu-latest
+    needs: [verify-production, rollback]
+    if: always() && inputs.stop_staging_after && inputs.skip_swap != true
+    continue-on-error: true
+    environment:
+      name: ${{ inputs.env_staging }}
+    env:
+      APP: ${{ inputs.app_name }}
+      RG: ${{ inputs.resource_group }}
+      SLOT: ${{ inputs.staging_slot_name }}
+      DRAIN: ${{ inputs.staging_drain_seconds }}
+      PRODUCTION: ${{ needs.verify-production.outputs.health_status }}
+      ROLLBACK: ${{ needs.rollback.result }}
+    steps:
+      - name: Decide
+        id: decide
+        run: |
+          echo "production=${PRODUCTION:-not checked} rollback=$ROLLBACK"
+          if [ "$PRODUCTION" = "healthy" ]; then
+            echo "action=drain-then-stop" >> "$GITHUB_OUTPUT"
+          elif [ "$ROLLBACK" = "success" ]; then
+            echo "action=stop" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Staging slot of $APP left running: this deploy did not end on a healthy swap or a roll back"
+            echo "action=keep" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the previous version one swap away
+        if: steps.decide.outputs.action == 'drain-then-stop'
+        run: sleep "$DRAIN"
+
+      - name: Login to Azure (OIDC)
+        if: steps.decide.outputs.action != 'keep'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Stop the staging slot
+        if: steps.decide.outputs.action != 'keep'
+        run: |
+          az webapp stop --name "$APP" --resource-group "$RG" --slot "$SLOT" \
+            || echo "::warning::The staging slot of $APP could not be stopped: stop it by hand"
+
+      - name: Logout from Azure
+        if: always() && steps.decide.outputs.action != 'keep'
+        run: az logout
 
   # ============================================
   # COMPUTE FINAL STATUS

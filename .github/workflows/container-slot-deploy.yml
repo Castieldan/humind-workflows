@@ -24,6 +24,13 @@
 # region: 30-60 s without the service per deploy (measured on chat-service,
 # 16-17/11/2026: 450-610 abandoned /agents/params in EU per deploy).
 #
+# Roll back (`rollback: true`): nothing is built or written. The version the
+# staging slot still holds (the previous one, after a successful deploy) is
+# swapped back into production through the same steps, in the same
+# concurrency group as a deploy. `version` then names the version expected in
+# the slot and the run refuses anything else: after a FAILED deploy the slot
+# holds the rejected version, which must never be swapped in by mistake.
+#
 # Requirements on the app (humind-infrastructure, e.g. chat-slots.tf): a slot
 # named `slot_name`, the warm-up settings on both sides, and any per-slot
 # setting marked sticky.
@@ -49,13 +56,20 @@ on:
         type: string
         default: 'staging'
       image_uri:
-        description: 'Full image URI to deploy (registry/name:tag)'
-        required: true
+        description: 'Full image URI to deploy (registry/name:tag). Unused when rollback is true.'
+        required: false
         type: string
+        default: ''
       version:
-        description: 'Version string injected as APP_VERSION (follows the swap into production)'
-        required: true
+        description: 'Deploy: version string injected as APP_VERSION (follows the swap into production). Roll back: the APP_VERSION the staging slot must hold.'
+        required: false
         type: string
+        default: ''
+      rollback:
+        description: 'Swap the version held by the staging slot back into production instead of deploying image_uri'
+        required: false
+        type: boolean
+        default: false
       app_url:
         description: 'Public URL of the App Service (shown on the GitHub environment)'
         required: true
@@ -104,8 +118,11 @@ jobs:
       RG: ${{ inputs.resource_group }}
       APP: ${{ inputs.app_name }}
       SLOT: ${{ inputs.slot_name }}
-      IMAGE: ${{ inputs.image_uri }}
-      VERSION: ${{ inputs.version }}
+      # IMAGE and VERSION are written to GITHUB_ENV by the first step: a job-level
+      # `env` entry of the same name would win over GITHUB_ENV.
+      INPUT_IMAGE: ${{ inputs.image_uri }}
+      INPUT_VERSION: ${{ inputs.version }}
+      ROLLBACK: ${{ inputs.rollback }}
       RETRIES: ${{ inputs.check_retries }}
       DELAY: ${{ inputs.check_delay }}
     steps:
@@ -116,7 +133,35 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      - name: Resolve the version to put in production
+        run: |
+          if [ "$ROLLBACK" = "true" ]; then
+            fx=$(az webapp config show -g "$RG" -n "$APP" --slot "$SLOT" --query linuxFxVersion -o tsv)
+            image="${fx#DOCKER|}"
+            version=$(az webapp config appsettings list -g "$RG" -n "$APP" --slot "$SLOT" --query "[?name=='APP_VERSION'].value | [0]" -o tsv)
+            live=$(az webapp config appsettings list -g "$RG" -n "$APP" --query "[?name=='APP_VERSION'].value | [0]" -o tsv)
+            echo "Production runs $live, the staging slot holds $version ($image)"
+            if [ -z "$image" ] || [ -z "$version" ]; then
+              echo "::error::The staging slot of $APP holds no version to roll back to"
+              exit 1
+            fi
+            if [ "$version" != "$INPUT_VERSION" ]; then
+              echo "::error::The staging slot of $APP holds '$version', not '$INPUT_VERSION'. Run again with version=$version only if that is the version production must return to."
+              exit 1
+            fi
+          else
+            image="$INPUT_IMAGE"
+            version="$INPUT_VERSION"
+            if [ -z "$image" ] || [ -z "$version" ]; then
+              echo "::error::image_uri and version are required for a deploy"
+              exit 1
+            fi
+          fi
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Set APP_VERSION and image on the staging slot
+        if: ${{ !inputs.rollback }}
         run: |
           az webapp config appsettings set \
             --resource-group "$RG" --name "$APP" --slot "$SLOT" \
@@ -128,8 +173,9 @@ jobs:
             --output none
 
       - name: Start the staging slot
-        # No-op when the slot is already running (e.g. after a failed run);
-        # the two writes above have then restarted it with the new values.
+        # No-op when the slot is already running (e.g. after a failed run, or a
+        # roll back inside the drain window); in a deploy the two writes above
+        # have then restarted it with the new values.
         run: az webapp start --resource-group "$RG" --name "$APP" --slot "$SLOT"
 
       - name: Wait for the staging slot to run the new image

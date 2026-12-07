@@ -95,7 +95,11 @@ jobs:
     concurrency:
       group: container-slot-deploy-${{ inputs.app_name }}
       cancel-in-progress: false
-    timeout-minutes: 30
+    # A swap whose warm-up never answers takes Azure about 23 min to give up
+    # (seen on the backend, 02/12 and 04/12/2026). A timeout cancels the job
+    # and skips every later step, "Stop the staging slot" included: leave room
+    # for a slow swap plus the verification, the wait and the stop.
+    timeout-minutes: 45
     env:
       RG: ${{ inputs.resource_group }}
       APP: ${{ inputs.app_name }}

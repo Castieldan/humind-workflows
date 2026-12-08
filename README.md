@@ -47,6 +47,8 @@ Zero-downtime deployment of a Docker image to an Azure App Service through its `
 
 **Requires:** a slot named `staging`, `WEBSITE_SWAP_WARMUP_PING_PATH` / `_STATUSES` on the app and its slot (the run refuses a slot without them), per-slot settings marked sticky, and the identities the slot needs.
 
+**Started for real:** Azure can report the instances of a slot `READY` minutes before their containers run (a slot stopped a few minutes earlier), and a swap issued in that window never completes. The run waits for the platform log of each instance to say `State: Started` (read through the management plane; only the lines of the platform are read). If that log cannot be read, `READY` instances are accepted 8 minutes into the wait, with a warning; if it says that an instance has not started, the run fails after 15 minutes and production is untouched.
+
 ```yaml
 uses: Castieldan/humind-workflows/.github/workflows/container-slot-deploy.yml@main
 with:

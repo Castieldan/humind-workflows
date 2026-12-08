@@ -15,8 +15,8 @@ Zero-downtime slot-based deployment for a single Azure App Service region.
 uses: Castieldan/humind-workflows/.github/workflows/slot-deploy-region.yml@main
 with:
   region_label: 'Europe'
-  app_name: 'app-humind-api-prod-001'
-  resource_group: 'rg-humind-api-prod-eu'
+  app_name: 'my-api-app'
+  resource_group: 'my-resource-group'
   staging_url: 'https://...staging.azurewebsites.net'
   production_url: 'https://...azurewebsites.net'
   artifact_name: 'node-app'
@@ -27,6 +27,9 @@ with:
   version: '20260223-a1b2c3d'
   # Optional: stop the staging slot once the deploy is over (it is started
   # again by the next deploy). The caller must then serialize its runs.
+  # The slot is stopped `staging_drain_seconds` (default 60) after a healthy
+  # production, or at once after a successful roll back; in every other case,
+  # and with `skip_swap`, it is left as it is.
   stop_staging_after: true
 secrets: inherit
 ```
@@ -55,6 +58,8 @@ with:
   environment_name: 'Production-Europe'
 ```
 
+**Sharing a plan:** `wait_for_stopped_slots: 'resource-group/app-name ...'` makes a deploy wait until the staging slot of each listed app is stopped, so that it does not start its own slot while another deploy of the same App Service plan is running. After 30 min it deploys anyway, with a warning. The wait is one-way (the listed apps do not wait for this one), so list the apps whose deploys stop their slot when they are done. The deploy identity needs the `Reader` role on the staging slot of each listed app, nothing more.
+
 **Roll back:** same call with `rollback: true` and no `image_uri`. `version` is then the version the slot must hold (the one that was in production before the last deploy); the run refuses anything else.
 
 ---
@@ -74,9 +79,9 @@ Deploy static files to Azure Blob Storage with CDN cache purge.
 ```yaml
 uses: Castieldan/humind-workflows/.github/workflows/blob-deploy.yml@main
 with:
-  storage_account_name: 'sthumindappprod001'
+  storage_account_name: 'mystorageaccount'
   artifact_name: 'build-output-prod'
-  front_door_resource_group: 'rg-humind-api-prod-eu'
+  front_door_resource_group: 'my-resource-group'
   front_door_profile: 'afd-humind-prod'
   front_door_endpoint: 'fde-humind-b2b-prod'
   environment_name: 'production'

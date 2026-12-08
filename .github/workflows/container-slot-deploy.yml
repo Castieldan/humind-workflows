@@ -2,6 +2,10 @@
 # Service through its staging slot.
 #
 # Deploy (one region per call, serialized per app by `concurrency`):
+#   0. With `wait_for_stopped_slots`: the run first waits (up to PLAN_WAIT,
+#      then goes on) until the staging slots of the other apps on the same
+#      App Service plan are stopped, so that this deploy does not start its
+#      slot while another one is started. One-way: the other apps do not wait.
 #   1. APP_VERSION and the image are set on the staging slot. The slot is kept
 #      STOPPED between deploys, so these two writes restart nothing.
 #   2. The slot starts once, with the right image and version, and every one
@@ -68,6 +72,11 @@ on:
         required: false
         type: boolean
         default: false
+      wait_for_stopped_slots:
+        description: 'Space-separated resource-group/app-name of the other App Services on the same plan: a deploy waits until their staging slot is stopped (the deploy identity needs the Reader role on each of these slots). Not used by a roll back.'
+        required: false
+        type: string
+        default: ''
       app_url:
         description: 'Public URL of the App Service (shown on the GitHub environment)'
         required: true
@@ -94,8 +103,9 @@ jobs:
       cancel-in-progress: false
     # A swap whose warm-up never answers can take Azure more than 20 min to
     # give up. A timeout cancels the job and skips every later step, the stop
-    # of the slot included: leave room for a slow swap plus what follows it.
-    timeout-minutes: 45
+    # of the slot included: leave room for the wait on the other slots, a slow
+    # swap and what follows it.
+    timeout-minutes: 80
     env:
       RG: ${{ inputs.resource_group }}
       APP: ${{ inputs.app_name }}
@@ -108,6 +118,8 @@ jobs:
       DELAY: '10'
       # Seconds the previous version stays started in the slot after a swap.
       DRAIN: '150'
+      # Longest wait, in seconds, for the other slots of the plan to stop.
+      PLAN_WAIT: '1800'
     steps:
       - name: Login to Azure (OIDC)
         id: login
@@ -178,6 +190,64 @@ jobs:
           fi
           echo "Version $VERSION, image $image"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Wait for the other staging slots of the plan
+        # A started slot takes its share of the plan's memory, and a swap takes
+        # more: this deploy lets the other one finish first. After PLAN_WAIT it
+        # goes on anyway: a slot left started with no deploy running is not a
+        # reason to hold releases. A roll back never waits.
+        if: ${{ !inputs.rollback && inputs.wait_for_stopped_slots != '' }}
+        env:
+          OTHERS: ${{ inputs.wait_for_stopped_slots }}
+        run: |
+          set -f
+          for other in $OTHERS; do
+            if ! [[ "$other" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+              echo "::error::wait_for_stopped_slots takes resource-group/app-name entries separated by spaces"
+              exit 1
+            fi
+          done
+          deadline=$(( $(date +%s) + PLAN_WAIT ))
+          while :; do
+            started=""
+            for other in $OTHERS; do
+              # A plain GET, which the Reader role allows (`az webapp show`
+              # also asks for the publishing profile, which it does not).
+              url="/subscriptions/{subscriptionId}/resourceGroups/${other%%/*}/providers/Microsoft.Web/sites/${other##*/}/slots/$SLOT?api-version=2023-12-01"
+              state=""
+              for i in 1 2 3; do
+                state=$(az rest --method get --url "$url" --query properties.state -o tsv 2>"$RUNNER_TEMP/slot-state.err" || echo "")
+                [ -n "$state" ] && break
+                if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
+              done
+              if [ -z "$state" ]; then
+                cat "$RUNNER_TEMP/slot-state.err" || true
+                echo "::error::The state of the staging slot of ${other##*/} could not be read: check the entry, its staging slot and the Reader role of the deploy identity on that slot"
+                exit 1
+              fi
+              if [ "$state" != "Stopped" ]; then started="$started ${other##*/}"; fi
+            done
+            if [ -z "$started" ]; then
+              echo "No other staging slot of the plan is started"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::warning::Still started after ${PLAN_WAIT}s:$started. Deploying anyway."
+              break
+            fi
+            echo "Waiting for the staging slot of:$started"
+            sleep 30
+          done
+
+      - name: Login to Azure again after the wait
+        # An Azure token lasts about an hour and cannot be renewed in a job:
+        # the deploy must not start on what the wait left of it.
+        if: ${{ !inputs.rollback && inputs.wait_for_stopped_slots != '' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Set APP_VERSION and image on the staging slot
         id: set

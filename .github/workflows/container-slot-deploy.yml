@@ -7,9 +7,11 @@
 #      App Service plan are stopped, so that this deploy does not start its
 #      slot while another one is started. One-way: the other apps do not wait.
 #   1. APP_VERSION and the image are set on the staging slot. The slot is kept
-#      STOPPED between deploys, so these two writes restart nothing.
+#      STOPPED between deploys (one left started is stopped first), so these
+#      two writes restart nothing.
 #   2. The slot starts once, with the right image and version, and every one
-#      of its instances must come up.
+#      of its instances must come up: READY, and a start written in its
+#      platform log (READY alone can come minutes too early).
 #   3. Swap staging -> production. Azure warms the slot up first and refuses
 #      the swap unless /health answers 200 (WEBSITE_SWAP_WARMUP_PING_PATH and
 #      _STATUSES on the slot: checked up front, a slot without them would be
@@ -120,10 +122,10 @@ jobs:
       DRAIN: '150'
       # Longest wait, in seconds, for the other slots of the plan to stop.
       PLAN_WAIT: '1800'
-      # Longest wait, in seconds, for the instances of the slot to start, and
-      # seconds of READY instances accepted as a started slot when its
-      # platform log does not confirm the start (a second instance has been
-      # seen to start more than 5 minutes after the first).
+      # Longest wait, in seconds, for the instances of the slot to start (a
+      # second instance has been seen to start more than 5 minutes after the
+      # first), and the wait after which READY instances are accepted as a
+      # started slot when its platform log cannot be read.
       START_WAIT: '900'
       START_FLOOR: '480'
     steps:
@@ -142,6 +144,11 @@ jobs:
         run: |
           if ! [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "::error::version is empty or has unexpected characters"
+            exit 1
+          fi
+          # Both names end up in a management URL further down.
+          if ! [[ "$RG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$APP" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+            echo "::error::resource_group or app_name is empty or has unexpected characters"
             exit 1
           fi
 
@@ -259,13 +266,14 @@ jobs:
         id: set
         if: ${{ !inputs.rollback }}
         run: |
+          # A slot left started (a cancelled run) is stopped first: each write
+          # would restart it, and the wait below could take the first of those
+          # restarts for the start of the new image.
+          az webapp stop --resource-group "$RG" --name "$APP" --slot "$SLOT"
           az webapp config appsettings set \
             --resource-group "$RG" --name "$APP" --slot "$SLOT" \
             --settings APP_VERSION="$VERSION" \
             --output none
-          # A slot that was left started restarts on this last write: only a
-          # start logged after it counts (see the wait below).
-          echo "SINCE=$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$GITHUB_ENV"
           az webapp config container set \
             --resource-group "$RG" --name "$APP" --slot "$SLOT" \
             --container-image-name "$IMAGE" \
@@ -273,10 +281,10 @@ jobs:
 
       - name: Start the staging slot
         id: start
-        # Starting a slot that already runs does nothing (e.g. after a cancelled
-        # run); in a deploy the two writes above have then restarted it with the
-        # new values. `started_by_run` tells the last step whether this run may
-        # stop the slot after a failure.
+        # In a roll back, starting a slot that already runs does nothing (e.g.
+        # after a cancelled deploy). `started_by_run` tells the last step
+        # whether this run may stop the slot after a failure. SINCE is the
+        # time after which the wait below looks for the start in the log.
         run: |
           state=""
           for i in 1 2 3; do
@@ -288,43 +296,58 @@ jobs:
             echo "::error::The state of the staging slot of $APP could not be read"
             exit 1
           fi
-          if [ "$state" != "Running" ]; then
+          # A deploy has just stopped the slot, whatever the state read says.
+          if [ "$state" != "Running" ] || [ "$ROLLBACK" != "true" ]; then
             echo "started_by_run=true" >> "$GITHUB_OUTPUT"
             echo "SINCE=$(date -u +%Y-%m-%dT%H:%M:%S)" >> "$GITHUB_ENV"
           fi
           az webapp start --resource-group "$RG" --name "$APP" --slot "$SLOT"
 
       - name: Wait for every instance of the staging slot
-        # Fails here, in a few minutes and with a clear message, when the
-        # container does not start, instead of inside a swap that waits much
-        # longer. The health check itself is the warm-up of the swap.
+        # Fails here, with a clear message, when the image is not set, when
+        # the instances do not come up or when their log says that they have
+        # not started, instead of inside a swap that waits much longer. The
+        # health check itself is the warm-up of the swap.
         #
         # READY is not enough: a slot stopped a few minutes ago reports its
         # instances READY seconds after the start request, minutes before
         # their containers run, and a swap issued in that window never
         # completes. The proof asked for is the platform log of each instance:
-        # its last state must be Started, after this run started or wrote the
-        # slot (SINCE). When that log does not confirm it (wording changed,
-        # download refused), READY for START_FLOOR seconds is accepted.
+        # its last state must be Started, after this run started the slot
+        # (SINCE). Only when that log cannot be read (download refused,
+        # wording changed) are READY instances accepted, START_FLOOR seconds
+        # into the wait.
         run: |
           api="api-version=2023-12-01"
           slot_url="/subscriptions/{subscriptionId}/resourceGroups/$RG/providers/Microsoft.Web/sites/$APP/slots/$SLOT"
           logs="$RUNNER_TEMP/slot-logs"
-          started_in_log() {
+          # Sets `log` to: started, "not started" or unreadable.
+          read_log() {
             local machines machine last
+            log=unreadable
+            machines=$(az rest --method get --url "$slot_url/instances?$api" --query "value[].properties.machineName" -o tsv 2> /dev/null) || return 0
+            [ -n "$machines" ] || return 0
             rm -rf "$logs"
             mkdir -p "$logs"
-            az rest --method post --url "$slot_url/containerlogs/zip/download?$api" --output-file "$logs/logs.zip" > /dev/null 2>&1 || return 1
-            unzip -q -o "$logs/logs.zip" -d "$logs" 2> /dev/null || return 1
-            machines=$(az rest --method get --url "$slot_url/instances?$api" --query "value[].properties.machineName" -o tsv 2> /dev/null) || return 1
-            [ -n "$machines" ] || return 1
-            for machine in $machines; do
-              [[ "$machine" =~ ^[A-Za-z0-9]+$ ]] || return 1
-              # One file per instance and per day, named <date>_<machine>_docker.log.
-              last=$(cat "$logs"/*_"$machine"_docker.log 2> /dev/null | grep -E '^[^ ]+ State: ' | tail -n 1 || true)
-              [[ "$last" == *" State: Started,"* ]] || return 1
-              [[ -z "${SINCE:-}" || "${last%% *}" > "$SINCE" ]] || return 1
-            done
+            # One file per instance and per day, named <date>_<machine>_docker.log,
+            # with the lines of the platform only.
+            if az rest --method post --url "$slot_url/containerlogs/zip/download?$api" --output-file "$logs/logs.zip" > /dev/null 2>&1 \
+              && unzip -q -o "$logs/logs.zip" '*_docker.log' -x '*_default_docker.log' -d "$logs" 2> /dev/null; then
+              log=started
+              while IFS= read -r machine; do
+                last=""
+                if [[ "$machine" =~ ^[A-Za-z0-9-]+$ ]]; then
+                  last=$(cat "$logs"/*_"$machine"_docker.log 2> /dev/null | grep -E '^[^ ]+ State: ' | tail -n 1 || true)
+                fi
+                if [ -z "$last" ]; then
+                  log=unreadable
+                elif [[ "$last" != *" State: Started,"* || ( -n "${SINCE:-}" && ! "${last%% *}" > "$SINCE" ) ]]; then
+                  log="not started"
+                  break
+                fi
+              done <<< "$machines"
+            fi
+            rm -rf "$logs"
           }
           begin=$(date +%s)
           while :; do
@@ -333,21 +356,23 @@ jobs:
             if [ "$fx" = "DOCKER|$IMAGE" ]; then image_set=yes; else image_set=no; fi
             if [ "$states" = "READY " ]; then ready=yes; else ready=no; fi
             waited=$(( $(date +%s) - begin ))
+            log="not read"
             if [ "$image_set" = yes ] && [ "$ready" = yes ]; then
-              if started_in_log; then
+              read_log
+              if [ "$log" = started ]; then
                 echo "Staging slot started with $IMAGE"
                 exit 0
               fi
-              if [ "$waited" -ge "$START_FLOOR" ]; then
-                echo "::warning::The platform log of the staging slot of $APP did not confirm its start; going on after ${waited}s of waiting with READY instances"
+              if [ "$log" = unreadable ] && [ "$waited" -ge "$START_FLOOR" ]; then
+                echo "::warning::The platform log of the staging slot of $APP could not be read; going on with READY instances, ${waited}s into the wait"
                 exit 0
               fi
             fi
             if [ "$waited" -ge "$START_WAIT" ]; then
-              echo "::error::The staging slot of $APP did not come up with $IMAGE"
+              echo "::error::The staging slot of $APP did not come up with $IMAGE (image set=$image_set, instances ready=$ready, platform log: $log)"
               exit 1
             fi
-            echo "After ${waited}s: image set=$image_set, instances ready=$ready, start confirmed by the platform log=no"
+            echo "After ${waited}s: image set=$image_set, instances ready=$ready, platform log: $log"
             sleep "$DELAY"
           done
 

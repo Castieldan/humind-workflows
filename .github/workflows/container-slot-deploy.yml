@@ -328,7 +328,7 @@ jobs:
             machines=$(az rest --method get --url "$slot_url/instances?$api" --query "value[].properties.machineName" -o tsv 2> /dev/null) || return 0
             [ -n "$machines" ] || return 0
             rm -rf "$logs"
-            mkdir -p "$logs"
+            mkdir -p "$logs" || return 0
             # One file per instance and per day, named <date>_<machine>_docker.log,
             # with the lines of the platform only.
             if az rest --method post --url "$slot_url/containerlogs/zip/download?$api" --output-file "$logs/logs.zip" > /dev/null 2>&1 \

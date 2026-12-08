@@ -2,6 +2,9 @@
 # Service through its staging slot.
 #
 # Deploy (one region per call, serialized per app by `concurrency`):
+#   0. With `wait_for_stopped_slots`: the run first waits until the staging
+#      slots of the other apps on the same App Service plan are stopped, so
+#      that two deploys never keep their slots started on the plan together.
 #   1. APP_VERSION and the image are set on the staging slot. The slot is kept
 #      STOPPED between deploys, so these two writes restart nothing.
 #   2. The slot starts once, with the right image and version, and every one
@@ -68,6 +71,11 @@ on:
         required: false
         type: boolean
         default: false
+      wait_for_stopped_slots:
+        description: 'Space-separated resource-group/app-name of the other App Services on the same plan: a deploy waits until their staging slot is stopped (the deploy identity needs the Reader role on each). Not used by a roll back.'
+        required: false
+        type: string
+        default: ''
       app_url:
         description: 'Public URL of the App Service (shown on the GitHub environment)'
         required: true
@@ -94,8 +102,9 @@ jobs:
       cancel-in-progress: false
     # A swap whose warm-up never answers can take Azure more than 20 min to
     # give up. A timeout cancels the job and skips every later step, the stop
-    # of the slot included: leave room for a slow swap plus what follows it.
-    timeout-minutes: 45
+    # of the slot included: leave room for the wait on the other slots, a slow
+    # swap and what follows it.
+    timeout-minutes: 80
     env:
       RG: ${{ inputs.resource_group }}
       APP: ${{ inputs.app_name }}
@@ -108,6 +117,8 @@ jobs:
       DELAY: '10'
       # Seconds the previous version stays started in the slot after a swap.
       DRAIN: '150'
+      # Longest wait, in seconds, for the other slots of the plan to stop.
+      PLAN_WAIT: '1800'
     steps:
       - name: Login to Azure (OIDC)
         id: login
@@ -178,6 +189,50 @@ jobs:
           fi
           echo "Version $VERSION, image $image"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Wait for the other staging slots of the plan
+        # A started slot takes its share of the plan's memory, and a swap takes
+        # more: this deploy lets the other one finish first. After PLAN_WAIT it
+        # goes on anyway: a slot left started with no deploy running is not a
+        # reason to hold releases. A roll back never waits.
+        if: ${{ !inputs.rollback && inputs.wait_for_stopped_slots != '' }}
+        env:
+          OTHERS: ${{ inputs.wait_for_stopped_slots }}
+        run: |
+          set -f
+          for other in $OTHERS; do
+            if ! [[ "$other" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::wait_for_stopped_slots takes resource-group/app-name entries separated by spaces"
+              exit 1
+            fi
+          done
+          deadline=$(( $(date +%s) + PLAN_WAIT ))
+          while :; do
+            started=""
+            for other in $OTHERS; do
+              state=""
+              for i in 1 2 3; do
+                state=$(az webapp show -g "${other%%/*}" -n "${other##*/}" --slot "$SLOT" --query state -o tsv 2>/dev/null || echo "")
+                [ -n "$state" ] && break
+                if [ "$i" -lt 3 ]; then sleep "$DELAY"; fi
+              done
+              if [ -z "$state" ]; then
+                echo "::error::The state of the staging slot of ${other##*/} could not be read: the deploy identity needs the Reader role on that app"
+                exit 1
+              fi
+              if [ "$state" != "Stopped" ]; then started="$started ${other##*/}"; fi
+            done
+            if [ -z "$started" ]; then
+              echo "No other staging slot of the plan is started"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::warning::Still started after ${PLAN_WAIT}s:$started. Deploying anyway."
+              break
+            fi
+            echo "Waiting for the staging slot of:$started"
+            sleep 30
+          done
 
       - name: Set APP_VERSION and image on the staging slot
         id: set

@@ -27,6 +27,9 @@ with:
   version: '20260223-a1b2c3d'
   # Optional: stop the staging slot once the deploy is over (it is started
   # again by the next deploy). The caller must then serialize its runs.
+  # The slot is stopped `staging_drain_seconds` (default 60) after a healthy
+  # production, or at once after a successful roll back; in every other case,
+  # and with `skip_swap`, it is left as it is.
   stop_staging_after: true
 secrets: inherit
 ```
@@ -54,6 +57,8 @@ with:
   app_url: ${{ vars.PROD_EU_URL }}
   environment_name: 'Production-Europe'
 ```
+
+**Sharing a plan:** `wait_for_stopped_slots: 'resource-group/app-name ...'` makes a deploy wait (30 min at most) until the staging slot of each listed app is stopped, so that two deploys do not keep their slots started on one App Service plan together. The deploy identity needs the `Reader` role on each listed app.
 
 **Roll back:** same call with `rollback: true` and no `image_uri`. `version` is then the version the slot must hold (the one that was in production before the last deploy); the run refuses anything else.
 
